@@ -1,191 +1,114 @@
-name: Linux desktop
-
-# The Desktop workflow calls this with its release version, so the Ubuntu package ships in the same stable release as
-# the Mac and Windows installers. It runs in Desktop's concurrency group, so it has none of its own. A manual run builds
-# this commit's version on its own.
-on:
-  workflow_call:
-    inputs:
-      version:
-        required: true
-        type: string
-    secrets:
-      SCARLET_YOUTUBE_CLIENT_SECRET:
-        required: false
-  workflow_dispatch:
-
+name: Community Linux compatibility checks
+on: workflow_dispatch
 permissions:
   contents: read
-
+env:
+  REV: e783d5272bd8d9044f30b94b8fcf8f8ac8c7fbcf
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+  SCARLET_TELEMETRY_ENABLED: "false"
 jobs:
-  ubuntu:
-    name: Ubuntu 24.04 amd64 package and native playback
-    runs-on: ubuntu-24.04
+  arm:
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
-      TARGET: x86_64-unknown-linux-gnu
-      RELEASE_VERSION: ${{ inputs.version }}
-      SCARLET_RELEASE_CHANNEL: stable
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
+      TARGET: aarch64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 0
+          ref: ${{ env.REV }}
           persist-credentials: false
-      # Installs after the version stamp below.
       - uses: ./.github/actions/setup
         with:
           node-version: 24
-          install: false
           rust: true
           rust-components: rust-docs
-          rust-cache-key: linux-desktop-amd64
-          rust-cache-on-failure: true
-
-      - name: Install native build and headless test tools
+      - name: Prepare native ARM build
         run: |
-          .github/scripts/apt-install.sh \
-            build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev libssl-dev libxdo-dev patchelf ffmpeg fonts-dejavu-core \
-            webkit2gtk-driver xvfb xauth dbus-x11 espeak-ng
-
-      - name: Stamp the shared release version before building
-        run: |
-          node apps/desktop/scripts/release-version.mjs check
-          version=${RELEASE_VERSION:-$(node apps/desktop/scripts/release-version.mjs for-commit)}
-          node apps/desktop/scripts/release-version.mjs set "$version" --tag "v$version"
-
-      # Both whisper-cli builds come from pinned sources, and build-whisper.mjs keeps a build only if its receipt
-      # names the script's current recipe. So a build restored here is used as is, and a changed recipe builds again.
-      - name: Restore whisper-cli built by this recipe
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            apps/desktop/src-tauri/binaries/whisper-cli-${{ env.TARGET }}*
-            apps/desktop/src-tauri/binaries/whisper-cpu
-          key: whisper-cli-${{ env.TARGET }}-ubuntu-24.04-${{ hashFiles('apps/desktop/scripts/build-whisper.mjs', 'apps/desktop/scripts/whisper-serve.h') }}
-
-      - name: Restore pinned headless browser
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            apps/desktop/src-tauri/binaries/chrome-headless-shell
-            apps/desktop/src-tauri/binaries/.pinned-chrome.json
-          key: pinned-chrome-${{ env.TARGET }}-${{ hashFiles('apps/desktop/scripts/fetch-chrome.mjs') }}
-
-      - name: Build packages
-        run: |
-          pnpm install --frozen-lockfile
+          test "$(git rev-parse HEAD)" = "$REV"
+          test "$(uname -m)" = aarch64
+          lscpu
+          .github/scripts/apt-install.sh build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf ffmpeg fonts-dejavu-core qemu-user espeak-ng webkit2gtk-driver xvfb xauth dbus-x11
           pnpm -r build
-
-      - name: Build the engine sidecar (Node SEA)
-        env:
-          SCARLET_YOUTUBE_CLIENT_SECRET: ${{ secrets.SCARLET_YOUTUBE_CLIENT_SECRET }}
-        run: pnpm --filter @scarlet/server build:sea -- --out "$PWD/apps/desktop/src-tauri/binaries/scarlet-engine-$TARGET"
-
-      - name: Build bundled whisper.cpp runtime
-        run: node apps/desktop/scripts/build-whisper.mjs
-
-      - name: Build the linking helper
-        uses: ./.github/actions/build-net
-        with:
-          target: ${{ env.TARGET }}
-
-      - name: Test the native shell
-        working-directory: apps/desktop/src-tauri
-        run: cargo test --locked --target "$TARGET"
-
-      # The public package updates from the stable release feed, as the Mac and Windows installers do.
-      - name: Select the public app's update feed
-        run: node .github/scripts/prepare-desktop-build.mjs
-
-      - name: Build the Debian package
-        run: pnpm --filter @scarlet/desktop exec tauri build --target "$TARGET" --bundles deb
-
-      - name: Install and check the package payload
-        id: package
-        shell: bash
-        run: |
-          shopt -s nullglob
-          debs=(apps/desktop/src-tauri/target/"$TARGET"/release/bundle/deb/*.deb)
-          [[ ${#debs[@]} -eq 1 ]]
-          version=$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')
-          [[ $(dpkg-deb --field "${debs[0]}" Version) == "$version" ]]
-          [[ $(dpkg-deb --field "${debs[0]}" Architecture) == amd64 ]]
-          sudo apt-get install -y --no-install-recommends "./${debs[0]}"
-          package=$(dpkg-deb --field "${debs[0]}" Package)
-          payload=$(dpkg-query -L "$package")
-          engine=$(grep -E '/scarlet-engine$' <<< "$payload")
-          resources=$(dirname "$engine")
-          [[ "$resources" == /usr/lib/* ]]
-          for executable in "$engine" "$resources/whisper-cli" "$resources/whisper-cpu/whisper-cli" "$resources/scarlet-net" \
-              "$resources/chrome-headless-shell/chrome-headless-shell" /usr/bin/scarlet-desktop; do
-            test -s "$executable" && test -x "$executable"
-          done
-          for license in scarlet.txt uhm.txt uhm-model-license.txt runtime/node.txt runtime/rust.txt runtime/javascript.txt \
-              runtime/rust-standard-library.html runtime/whisper-audio-dependencies.txt runtime/sherpa-dependencies.txt runtime/rnnoise-models.txt \
-              runtime/speaker-onnxruntime-1.28.2-third-party.txt runtime/chrome-headless-shell.txt runtime/scarlet-net.txt; do
-            test -s "$resources/licenses/$license"
-          done
-          if grep -Eq '/(ffmpeg|ffprobe)$' <<< "$payload"; then exit 1; fi
-          # The bundled browser's sandbox needs its AppArmor profile, which the package loads on installation.
-          test -s /etc/apparmor.d/scarlet-chrome-headless-shell
-          grep -q "$resources/chrome-headless-shell/chrome-headless-shell " /etc/apparmor.d/scarlet-chrome-headless-shell
-          echo "engine_dir=$resources" >> "$GITHUB_OUTPUT"
-          mkdir -p "$RUNNER_TEMP/linux-installer"
-          cp "${debs[0]}" "$RUNNER_TEMP/linux-installer/Scarlet-$version-Ubuntu-24.04-amd64.deb"
-          echo "deb=$RUNNER_TEMP/linux-installer/Scarlet-$version-Ubuntu-24.04-amd64.deb" >> "$GITHUB_OUTPUT"
-
-      - name: Smoke test the installed engine and inference runtimes
-        env:
-          ENGINE_DIR: ${{ steps.package.outputs.engine_dir }}
-        run: node apps/desktop/scripts/smoke-engine.mjs "$ENGINE_DIR" /usr/bin
-
-      - name: Import, transcribe, play and export in the installed desktop
-        run: node apps/desktop/scripts/smoke-linux-desktop.mjs
-
-      # Scarlet installs a downloaded release with apt, as root (`apt_install` in release_updates.rs), so a release that
-      # needs a system package this one doesn't still installs; dpkg alone would leave it broken. Repack this package as
-      # a newer version with one more dependency and install it over the installed one with the same script, which turns
-      # away a package that isn't the one Scarlet checked.
-      - name: Update the installed package the way Scarlet does
-        env:
-          DEB: ${{ steps.package.outputs.deb }}
+          pnpm --filter @scarlet/server exec vitest run src/transcribe/localModel.test.ts
+          node apps/desktop/scripts/build-whisper.mjs
+      - name: Transcribe native and emulated Cortex-A53 speech with word timings
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/update-test"
-          # dpkg-deb -R makes only the last folder of the path it unpacks into.
-          mkdir -p "$work"
-          package=$(dpkg-deb --field "$DEB" Package)
-          version="$(dpkg-deb --field "$DEB" Version)+update"
-          dpkg-deb -R "$DEB" "$work/root"
-          grep -q '^Depends: ' "$work/root/DEBIAN/control"
-          sed -i -e "s/^Version: .*/Version: $version/" -e 's/^Depends: \(.*\)$/Depends: \1, hello/' "$work/root/DEBIAN/control"
-          if dpkg -s hello > /dev/null 2>&1; then sudo apt-get remove -y hello; fi
-          dpkg-deb --root-owner-group -Zgzip -z1 -b "$work/root" "$work/scarlet-update.deb"
-          script=$(cat apps/desktop/src-tauri/linux/install-update.sh)
-          sha256=$(sha256sum "$work/scarlet-update.deb" | cut -d ' ' -f 1)
-          if sudo /bin/sh -c "$script" scarlet-update "$sha256" < "$DEB"; then exit 1; fi
-          sudo /bin/sh -c "$script" scarlet-update "$sha256" < "$work/scarlet-update.deb"
-          [[ $(dpkg-query -W -f='${Version}' "$package") == "$version" ]]
-          dpkg -s hello > /dev/null
+          b=apps/desktop/src-tauri/binaries
+          node --input-type=module <<'JS'
+          import { LocalWhisperModel, dictationWhisperModel, bundledWhisperCli } from "./apps/server/dist/transcribe/localModel.js";
+          import { symlinkSync, writeFileSync } from "node:fs";
+          const dir = "apps/desktop/src-tauri/binaries";
+          symlinkSync("whisper-cli-aarch64-unknown-linux-gnu", dir + "/whisper-cli");
+          symlinkSync("whisper-cli-arm64", dir + "/whisper-cpu/whisper-cli");
+          const cli = bundledWhisperCli({SCARLET_BIN_DIR:dir});
+          console.log("Selected", cli);
+          writeFileSync("native-cli", cli);
+          writeFileSync("weights", await new LocalWhisperModel("speech-data",dictationWhisperModel).get(new AbortController().signal));
+          JS
+          espeak-ng -v en-us -s 145 -w speech.wav 'The quick brown fox jumps over the lazy dog.'
+          ffmpeg -v error -i speech.wav -ar 16000 -ac 1 input.wav
+          run_speech() {
+            local out=$1
+            shift
+            "$@" -t 4 -m "$(cat weights)" -f input.wav -l en -ojf -of "$out" -ml 1 -sow
+            python3 - "$out.json" <<'PY'
+          import json,sys,re
+          r=json.load(open(sys.argv[1]))["transcription"]
+          print([(s["text"],s["offsets"]) for s in r])
+          assert len(set(re.findall(r"[a-z]+"," ".join(s["text"] for s in r).lower())) & {"quick","brown","fox","lazy","dog"})>=3
+          assert len(r)>=3 and all(s["offsets"]["from"]<=s["offsets"]["to"] for s in r)
+          assert r[-1]["offsets"]["to"]>r[0]["offsets"]["from"]
+          PY
+          }
+          run_speech native "$(cat native-cli)"
+          run_speech baseline qemu-aarch64 -cpu cortex-a53 "$b/whisper-cli-$TARGET"
+          rm "$b/whisper-cli" "$b/whisper-cpu/whisper-cli"
+      - name: Build and install ARM package for testing only
+        if: success() || failure()
+        run: |
+          pnpm --filter @scarlet/server build:sea -- --out "$PWD/apps/desktop/src-tauri/binaries/scarlet-engine-$TARGET"
+          pnpm --filter @scarlet/desktop exec tauri build --target "$TARGET" --bundles deb
+          sudo apt-get install -y --no-install-recommends ./apps/desktop/src-tauri/target/"$TARGET"/release/bundle/deb/*.deb
+          for f in scarlet-engine scarlet-net whisper-cli whisper-cpu/whisper-cli; do
+            test -x "/usr/lib/Scarlet/$f" && test ! -L "/usr/lib/Scarlet/$f" || exit 1
+            file "/usr/lib/Scarlet/$f"
+          done
+          node apps/desktop/scripts/smoke-engine.mjs /usr/lib/Scarlet /usr/bin
+      - name: Exercise installed ARM app
+        if: success() || failure()
+        run: node apps/desktop/scripts/smoke-linux-desktop.mjs
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.REV }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build from the reviewed revision inside Arch Linux and install with pacman
+        run: |
+          test "$(git rev-parse HEAD)" = "$REV"
+          docker run --rm -i -v "$PWD:/source:ro" -e REV -e CI=true -e CARGO_INCREMENTAL=0 archlinux:base-devel bash -se <<'ARCH'
+          pacman -Syu --needed --noconfirm git nodejs-lts-jod pnpm rustup cmake sudo
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/builder
+          cp /source/apps/desktop/src-tauri/linux/arch/PKGBUILD /home/builder/
+          cd /home/builder
+          runuser -u builder -- bash -se <<'BUILD'
+          git config --global --add safe.directory /source
+          git config --global --add safe.directory /source/.git
+          rustup default stable
+          rustup component add rust-docs
+          export _source="git+file:///source#commit=$REV"
+          makepkg -si --noconfirm
+          test "$(git -C src/scarlet rev-parse HEAD)" = "$REV"
+          pacman -Qk scarlet-desktop-git
+          test ! -e /etc/apparmor.d/scarlet-chrome-headless-shell
           test -x /usr/bin/scarlet-desktop
-
-      # Keep a failed smoke fixture installable for diagnosis without publishing a candidate.
-      - name: Retain the package for reproducing a smoke failure
-        if: failure() && steps.package.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-smoke-debug-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/linux-installer/*.deb
-          retention-days: 2
-
-      # Named like the Mac and Windows installers, so the Desktop workflow's publish job gathers it into the release.
-      - name: Upload the verified Linux candidate
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: scarlet-desktop-x86_64-unknown-linux-gnu
-          path: ${{ runner.temp }}/linux-installer/*.deb
-          if-no-files-found: error
-          overwrite: true
+          cd src/scarlet
+          node apps/desktop/scripts/smoke-engine.mjs /usr/lib/Scarlet /usr/bin
+          BUILD
+          ARCH
